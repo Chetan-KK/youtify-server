@@ -21,7 +21,7 @@ const authLimiter = rateLimit({
   message: { error: 'Too many requests. Please try again later.' },
 });
 
-app.get('/health', (_req, res) => {
+app.get(['/', '/health', '/helth'], (_req, res) => {
   res.json({ ok: true });
 });
 
