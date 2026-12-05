@@ -16,6 +16,7 @@ model User {
   playedCount    Int             @default(0)
   favorites      Favorite[]
   likedPlaylists LikedPlaylist[]
+  userPlaylists  UserPlaylist[]
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 }
@@ -52,6 +53,38 @@ model LikedPlaylist {
 
   @@unique([userId, playlistId])
   @@index([userId, createdAt])
+}
+
+model UserPlaylist {
+  id        String              @id @default(cuid())
+  userId    String
+  name      String
+  isPublic  Boolean             @default(true)
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+  tracks    UserPlaylistTrack[]
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model UserPlaylistTrack {
+  id         String   @id @default(cuid())
+  playlistId String
+  videoId    String
+  title      String
+  artist     String   @default("Youtify Audio")
+  views      String   @default("Youtify Audio")
+  duration   String   @default("")
+  audioUrl   String?
+  artworkUrl String?
+  addedAt    DateTime @default(now())
+
+  playlist UserPlaylist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+
+  @@unique([playlistId, videoId])
+  @@index([playlistId, addedAt])
 }
 
 model EmailOtp {
