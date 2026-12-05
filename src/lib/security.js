@@ -67,6 +67,7 @@ export function serializeUser(user) {
     email: user.email,
     name: user.name,
     emailVerified: user.emailVerified,
+    playedCount: user.playedCount ?? 0,
     createdAt: user.createdAt,
   };
 }

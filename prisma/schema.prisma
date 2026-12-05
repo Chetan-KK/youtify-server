@@ -8,14 +8,16 @@ datasource db {
 }
 
 model User {
-  id            String     @id @default(cuid())
-  email         String     @unique
-  name          String
-  passwordHash  String
-  emailVerified Boolean    @default(true)
-  favorites     Favorite[]
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String
+  emailVerified  Boolean         @default(true)
+  playedCount    Int             @default(0)
+  favorites      Favorite[]
+  likedPlaylists LikedPlaylist[]
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
 }
 
 model Favorite {
@@ -33,6 +35,22 @@ model Favorite {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, videoId])
+  @@index([userId, createdAt])
+}
+
+model LikedPlaylist {
+  id           String   @id @default(cuid())
+  userId       String
+  playlistId   String
+  title        String
+  artist       String   @default("YouTube Music")
+  coverVideoId String
+  coverUrl     String?
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, playlistId])
   @@index([userId, createdAt])
 }
 

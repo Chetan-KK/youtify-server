@@ -96,3 +96,86 @@ favoritesRouter.delete('/:videoId', async (req, res) => {
     return res.status(500).json({ error: 'Could not remove favorite.' });
   }
 });
+
+favoritesRouter.get('/playlists', async (req, res) => {
+  try {
+    const playlists = await prisma.likedPlaylist.findMany({
+      where: { userId: req.auth.userId },
+      orderBy: { createdAt: 'desc' },
+    });
+    return res.json({
+      playlists: playlists.map((item) => ({
+        playlistId: item.playlistId,
+        title: item.title,
+        artist: item.artist,
+        coverVideoId: item.coverVideoId,
+        coverUrl: item.coverUrl,
+      })),
+    });
+  } catch (err) {
+    console.error('get liked playlists error:', err);
+    return res.status(500).json({ error: 'Could not load liked playlists.' });
+  }
+});
+
+favoritesRouter.post('/playlists', async (req, res) => {
+  try {
+    const playlistId = String(req.body?.playlistId || '').trim();
+    const title = String(req.body?.title || '').trim();
+    const artist = String(req.body?.artist || 'YouTube Music').trim();
+    const coverVideoId = String(req.body?.coverVideoId || '').trim();
+    const coverUrl = req.body?.coverUrl ? String(req.body.coverUrl).trim() : null;
+
+    if (!playlistId || !title) {
+      return res
+        .status(400)
+        .json({ error: 'Playlist id and title are required.' });
+    }
+
+    const saved = await prisma.likedPlaylist.upsert({
+      where: {
+        userId_playlistId: { userId: req.auth.userId, playlistId },
+      },
+      update: { title, artist, coverVideoId, coverUrl },
+      create: {
+        userId: req.auth.userId,
+        playlistId,
+        title,
+        artist: artist || 'YouTube Music',
+        coverVideoId,
+        coverUrl,
+      },
+    });
+
+    return res.status(201).json({
+      playlist: {
+        playlistId: saved.playlistId,
+        title: saved.title,
+        artist: saved.artist,
+        coverVideoId: saved.coverVideoId,
+        coverUrl: saved.coverUrl,
+      },
+    });
+  } catch (err) {
+    console.error('add liked playlist error:', err);
+    return res.status(500).json({ error: 'Could not save liked playlist.' });
+  }
+});
+
+favoritesRouter.delete('/playlists/:playlistId', async (req, res) => {
+  try {
+    const playlistId = String(req.params.playlistId || '').trim();
+    if (!playlistId) {
+      return res.status(400).json({ error: 'Playlist id is required.' });
+    }
+
+    await prisma.likedPlaylist.deleteMany({
+      where: { userId: req.auth.userId, playlistId },
+    });
+
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('delete liked playlist error:', err);
+    return res.status(500).json({ error: 'Could not remove liked playlist.' });
+  }
+});

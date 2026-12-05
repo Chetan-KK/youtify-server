@@ -303,3 +303,17 @@ authRouter.patch('/me', requireAuth, async (req, res) => {
     return res.status(500).json({ error: 'Could not update profile.' });
   }
 });
+
+authRouter.post('/played', requireAuth, async (req, res) => {
+  try {
+    const user = await prisma.user.update({
+      where: { id: req.auth.userId },
+      data: { playedCount: { increment: 1 } },
+      select: { playedCount: true },
+    });
+    return res.json({ playedCount: user.playedCount });
+  } catch (err) {
+    console.error('increment played error:', err);
+    return res.status(500).json({ error: 'Could not update played count.' });
+  }
+});
