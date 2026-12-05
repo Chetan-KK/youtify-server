@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import { env } from './config/env.js';
 import { authRouter } from './routes/auth.js';
 import { favoritesRouter } from './routes/favorites.js';
+import { feedbackRouter } from './routes/feedback.js';
 
 const app = express();
 
@@ -23,7 +24,7 @@ app.use(
       // Mobile apps and curl/server-to-server requests send no Origin header.
       if (!origin) return callback(null, true);
       if (allowedOrigins.includes(origin)) return callback(null, true);
-      if (!env.isProduction && origin.startsWith('http://localhost')) {
+      if (!env.isProd && origin.startsWith('http://localhost')) {
         return callback(null, true);
       }
       return callback(new Error('Not allowed by CORS'));
@@ -56,6 +57,14 @@ const otpLimiter = rateLimit({
   message: { error: 'Too many verification requests. Please wait 15 minutes.' },
 });
 
+const feedbackLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many feedback submissions. Please try again later.' },
+});
+
 app.use(apiLimiter);
 
 app.get(['/', '/health', '/helth'], (_req, res) => {
@@ -66,6 +75,7 @@ app.use('/auth/request-otp', otpLimiter);
 app.use('/auth/verify-otp', otpLimiter);
 app.use('/auth', authLimiter, authRouter);
 app.use('/favorites', favoritesRouter);
+app.use('/feedback', feedbackLimiter, feedbackRouter);
 
 app.use((_req, res) => {
   res.status(404).json({ error: 'Not found.' });

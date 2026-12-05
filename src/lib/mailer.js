@@ -46,3 +46,37 @@ export async function sendOtpEmail({ to, code }) {
 
   return { delivered: true };
 }
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export async function sendFeedbackEmail({ fromEmail, message }) {
+  const smtp = getTransporter();
+  if (!smtp) {
+    console.log(`[DEV FEEDBACK] From: ${fromEmail} | Message: ${message}`);
+    return { delivered: false };
+  }
+
+  await smtp.sendMail({
+    from: env.smtpFrom,
+    to: env.feedbackTo,
+    replyTo: fromEmail,
+    subject: `Youtify Feedback from ${fromEmail}`,
+    text: `From: ${fromEmail}\n\n${message}`,
+    html: `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background:#121212; color:#ffffff; padding:28px; border-radius:12px; max-width:540px;">
+        <h2 style="color:#1ed760; margin:0 0 12px;">Youtify Feedback</h2>
+        <p style="margin:0 0 14px; color:#b3b3b3;">From: <strong style="color:#ffffff;">${escapeHtml(fromEmail)}</strong></p>
+        <div style="background:#242424; padding:16px; border-radius:8px; white-space:pre-wrap; line-height:1.5; color:#ffffff;">${escapeHtml(message)}</div>
+      </div>
+    `,
+  });
+
+  return { delivered: true };
+}
