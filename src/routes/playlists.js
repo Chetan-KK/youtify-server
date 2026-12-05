@@ -43,7 +43,7 @@ playlistsRouter.get('/', async (req, res) => {
 playlistsRouter.post('/', async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
-    const isPublic = req.body?.isPublic !== false;
+    const isPublic = req.body?.isPublic === true;
     if (!name || name.length > 80) {
       return res
         .status(400)
