@@ -6,6 +6,7 @@ import { env } from './config/env.js';
 import { authRouter } from './routes/auth.js';
 import { favoritesRouter } from './routes/favorites.js';
 import { feedbackRouter } from './routes/feedback.js';
+import { youtubeRouter } from './routes/youtube.js';
 
 const app = express();
 
@@ -76,6 +77,7 @@ app.use('/auth/verify-otp', otpLimiter);
 app.use('/auth', authLimiter, authRouter);
 app.use('/favorites', favoritesRouter);
 app.use('/feedback', feedbackLimiter, feedbackRouter);
+app.use('/youtube', youtubeRouter);
 
 app.use((_req, res) => {
   res.status(404).json({ error: 'Not found.' });

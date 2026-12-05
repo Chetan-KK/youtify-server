@@ -35,5 +35,6 @@ export const env = {
   smtpPass: process.env.SMTP_PASS || '',
   smtpFrom: process.env.SMTP_FROM || 'Youtify <no-reply@youtify.app>',
   feedbackTo: process.env.FEEDBACK_EMAIL || 'test@example.com',
+  youtubeApiKey: process.env.YOUTUBE_API_KEY || '',
   isProd,
 };
