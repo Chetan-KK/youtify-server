@@ -22,10 +22,16 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 30 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
 
+function parseOtpPurpose(raw) {
+  if (raw === 'login') return 'login';
+  if (raw === 'reset') return 'reset';
+  return 'signup';
+}
+
 authRouter.post('/request-otp', async (req, res) => {
   try {
     const email = normalizeEmail(req.body?.email);
-    const purpose = req.body?.purpose === 'login' ? 'login' : 'signup';
+    const purpose = parseOtpPurpose(req.body?.purpose);
 
     if (!isValidEmail(email)) {
       return res.status(400).json({ error: 'Enter a valid email address.' });
@@ -37,7 +43,7 @@ authRouter.post('/request-otp', async (req, res) => {
         error: 'An account with this email already exists. Please log in.',
       });
     }
-    if (purpose === 'login' && !existingUser) {
+    if ((purpose === 'login' || purpose === 'reset') && !existingUser) {
       return res.status(404).json({
         error: 'No account found with this email.',
       });
@@ -90,7 +96,7 @@ authRouter.post('/verify-otp', async (req, res) => {
   try {
     const email = normalizeEmail(req.body?.email);
     const code = String(req.body?.code || '').trim();
-    const purpose = req.body?.purpose === 'login' ? 'login' : 'signup';
+    const purpose = parseOtpPurpose(req.body?.purpose);
 
     if (!isValidEmail(email) || !/^\d{6}$/.test(code)) {
       return res
@@ -267,6 +273,86 @@ authRouter.post('/login', async (req, res) => {
   } catch (err) {
     console.error('login error:', err);
     return res.status(500).json({ error: 'Could not log in.' });
+  }
+});
+
+authRouter.post('/reset-password', async (req, res) => {
+  try {
+    const verificationToken = String(req.body?.verificationToken || '');
+    const password = String(req.body?.password || '');
+
+    if (!verificationToken) {
+      return res.status(400).json({ error: 'Email verification is required.' });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: 'Password must be at least 8 characters.',
+      });
+    }
+
+    let payload;
+    try {
+      payload = verifyToken(verificationToken);
+    } catch {
+      return res.status(401).json({
+        error: 'Verification expired. Please request a new code.',
+      });
+    }
+
+    if (
+      payload?.purpose !== 'otp_verified' ||
+      !payload?.otpId ||
+      !payload?.email
+    ) {
+      return res.status(401).json({ error: 'Invalid verification token.' });
+    }
+
+    const email = normalizeEmail(payload.email);
+
+    const user = await prisma.$transaction(async (tx) => {
+      const otp = await tx.emailOtp.findUnique({ where: { id: payload.otpId } });
+      if (
+        !otp ||
+        otp.email !== email ||
+        otp.purpose !== 'reset' ||
+        !otp.verifiedAt ||
+        otp.consumedAt
+      ) {
+        throw new Error('OTP_INVALID');
+      }
+
+      const existing = await tx.user.findUnique({ where: { email } });
+      if (!existing) {
+        throw new Error('USER_NOT_FOUND');
+      }
+
+      await tx.emailOtp.update({
+        where: { id: otp.id },
+        data: { consumedAt: new Date() },
+      });
+
+      return tx.user.update({
+        where: { id: existing.id },
+        data: { passwordHash: hashPassword(password) },
+      });
+    });
+
+    return res.json({
+      message: 'Password updated successfully.',
+      token: signAccessToken(user),
+      user: serializeUser(user),
+    });
+  } catch (err) {
+    if (err?.message === 'OTP_INVALID') {
+      return res.status(401).json({
+        error: 'Verification already used or invalid. Please request a new code.',
+      });
+    }
+    if (err?.message === 'USER_NOT_FOUND') {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    console.error('reset-password error:', err);
+    return res.status(500).json({ error: 'Could not update password.' });
   }
 });
 
