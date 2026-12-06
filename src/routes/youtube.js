@@ -710,52 +710,98 @@ function scoreYouTubeCandidate(
     }
   }
 
-  if (yChannel.includes('topic') || yTitle.includes('official audio')) {
-    score += 10;
+  if (yChannel.includes('topic') || /\baudio\b/i.test(yTitle)) {
+    score += 35;
   }
-  for (const noisy of ['cover', 'reaction', '1 hour', 'slowed', 'reverb', 'karaoke']) {
+  for (const noisy of [
+    'live',
+    'concert',
+    'reprise',
+    'remix',
+    'cover',
+    'reaction',
+    '1 hour',
+    'slowed',
+    'reverb',
+    'karaoke',
+    'official video',
+    'music video',
+  ]) {
     if (yTitle.includes(noisy) && !sTitle.includes(noisy)) {
-      score -= 15;
+      score -= 25;
     }
   }
   return score;
 }
 
-async function findNearestYouTubeTrack({ title, artist, durationMs }) {
+async function fetchYouTubeCandidatesForTrack(query) {
   try {
-    const query = artist ? `${title} - ${artist}` : title;
-    const data = await innerTubePost(query.trim(), 'EgIQAQ==');
+    const data = await ytGet('/search', {
+      part: 'snippet',
+      type: 'video',
+      videoCategoryId: '10',
+      maxResults: 10,
+      q: query,
+    });
+    return (data.items || [])
+      .map((item) => ({
+        id: item?.id?.videoId,
+        ytTitle: item?.snippet?.title || '',
+        ytArtist: item?.snippet?.channelTitle || 'YouTube Music',
+        duration: '',
+      }))
+      .filter((c) => c.id && c.ytTitle);
+  } catch (ytErr) {
+    if (!isQuotaOrConfigError(ytErr)) {
+      throw ytErr;
+    }
+    const data = await innerTubePost(query, 'EgIQAQ==');
     const items = extractInnerTubeItems(data);
-    let best = null;
-    let bestScore = -Infinity;
-
-    for (let idx = 0; idx < items.length && idx < 8; idx++) {
+    const candidates = [];
+    for (let idx = 0; idx < items.length && candidates.length < 10; idx++) {
       const v = items[idx]?.videoRenderer;
       const id = v?.videoId;
       const ytTitle =
         v?.title?.runs?.map((r) => r.text).join('') || v?.title?.simpleText || '';
       if (!id || !ytTitle) continue;
-      const ytArtist =
-        v?.ownerText?.runs?.[0]?.text ||
-        v?.longBylineText?.runs?.[0]?.text ||
-        'YouTube Music';
-      const duration = v?.lengthText?.simpleText || '';
+      candidates.push({
+        id,
+        ytTitle,
+        ytArtist:
+          v?.ownerText?.runs?.[0]?.text ||
+          v?.longBylineText?.runs?.[0]?.text ||
+          'YouTube Music',
+        duration: v?.lengthText?.simpleText || '',
+      });
+    }
+    return candidates;
+  }
+}
+
+async function findNearestYouTubeTrack({ title, artist, durationMs }) {
+  try {
+    const query = artist ? `${title} ${artist} audio` : `${title} audio`;
+    const candidates = await fetchYouTubeCandidatesForTrack(query.trim());
+    let best = null;
+    let bestScore = -Infinity;
+
+    for (const c of candidates) {
       const score = scoreYouTubeCandidate(
         title,
         artist,
         durationMs,
-        ytTitle,
-        ytArtist,
-        duration,
+        c.ytTitle,
+        c.ytArtist,
+        c.duration,
       );
       if (score > bestScore) {
         bestScore = score;
         best = {
-          id,
-          title: ytTitle,
-          artist: ytArtist,
+          id: c.id,
+          title: c.ytTitle,
+          artist: c.ytArtist,
           views: 'YouTube Music',
-          duration,
+          duration: c.duration,
         };
       }
     }
@@ -768,6 +814,118 @@ async function findNearestYouTubeTrack({ title, artist, durationMs }) {
     return best;
   } catch {
     return null;
+  }
+}
+
+const SPOTIFY_PATHFINDER_URL =
+  'https://api-partner.spotify.com/pathfinder/v2/query';
+let spotifyPlaylistHash =
+  '9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e';
+
+async function refreshSpotifyPlaylistHash(playlistId) {
+  try {
+    const html = await fetch(`https://open.spotify.com/playlist/${playlistId}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(10000),
+    }).then((r) => r.text());
+    const scriptUrls = [
+      ...html.matchAll(
+        /https:\/\/open\.spotifycdn\.com\/cdn\/build\/web-player\/web-player\.[^"']+\.js/g,
+      ),
+    ].map((m) => m[0]);
+    for (const scriptUrl of scriptUrls) {
+      const js = await fetch(scriptUrl, {
+        signal: AbortSignal.timeout(10000),
+      }).then((r) => r.text());
+      const hashMatch = js.match(
+        /"fetchPlaylistContents","query","([a-f0-9]{64})"/,
+      );
+      if (hashMatch?.[1]) {
+        spotifyPlaylistHash = hashMatch[1];
+        return spotifyPlaylistHash;
+      }
+    }
+  } catch {}
+  return spotifyPlaylistHash;
+}
+
+async function fetchSpotifyRemainingTracks(
+  playlistId,
+  sessionToken,
+  spotifyTracks,
+) {
+  if (!sessionToken || spotifyTracks.length < 100) return;
+  let offset = spotifyTracks.length;
+  let refreshedHash = false;
+
+  while (spotifyTracks.length < 5000) {
+    try {
+      const res = await fetch(SPOTIFY_PATHFINDER_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0',
+        },
+        body: JSON.stringify({
+          variables: {
+            uri: `spotify:playlist:${playlistId}`,
+            offset,
+            limit: 100,
+            enableWatchFeedEntrypoint: false,
+          },
+          operationName: 'fetchPlaylistContents',
+          extensions: {
+            persistedQuery: {
+              version: 1,
+              sha256Hash: spotifyPlaylistHash,
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (res.status === 412 && !refreshedHash) {
+        refreshedHash = true;
+        await refreshSpotifyPlaylistHash(playlistId);
+        continue;
+      }
+      if (!res.ok) break;
+
+      const data = await res.json();
+      const content = data?.data?.playlistV2?.content;
+      const items = Array.isArray(content?.items) ? content.items : [];
+      if (items.length === 0) break;
+
+      for (const item of items) {
+        const trackData = item?.itemV2?.data;
+        const title = String(trackData?.name || '').trim();
+        if (!title) continue;
+        const artistItems =
+          trackData?.artists?.items ||
+          trackData?.albumOfTrack?.artists?.items ||
+          [];
+        const artist = artistItems
+          .map((a) => a?.profile?.name)
+          .filter(Boolean)
+          .join(', ');
+        spotifyTracks.push({
+          title,
+          artist,
+          durationMs: Number(trackData?.trackDuration?.totalMilliseconds) || 0,
+        });
+        if (spotifyTracks.length >= 5000) break;
+      }
+
+      offset += items.length;
+      const totalCount = Number(content?.totalCount) || 0;
+      if (totalCount > 0 && offset >= totalCount) break;
+    } catch {
+      break;
+    }
   }
 }
 
@@ -816,8 +974,15 @@ youtubeRouter.post('/import-spotify', async (req, res) => {
         artist: String(t?.subtitle || '').trim(),
         durationMs: Number(t?.duration) || 0,
       }))
-      .filter((t) => t.title.length > 0)
-      .slice(0, 100);
+      .filter((t) => t.title.length > 0);
+
+    const sessionToken =
+      parsed?.props?.pageProps?.state?.settings?.session?.accessToken;
+    await fetchSpotifyRemainingTracks(playlistId, sessionToken, spotifyTracks);
+
+    if (spotifyTracks.length > 5000) {
+      spotifyTracks.length = 5000;
+    }
 
     const playlistName = String(
       entity?.name || 'Imported Spotify Playlist',
