@@ -136,20 +136,71 @@ function parseInnerTubePlaylists(items, fallbackCoverVideoId = '', max = 20) {
   return albums;
 }
 
+function buildAudioSearchQuery(q) {
+  if (/\b(audio|song|music|lofi|remix|live|cover|video|concert|karaoke)\b/i.test(q)) {
+    return q;
+  }
+  return `${q} audio`;
+}
+
+function rankSongSearchResults(videos, rawQuery) {
+  const qLower = String(rawQuery || '').toLowerCase();
+  const noisyTerms = [
+    'live',
+    'concert',
+    'reprise',
+    'remix',
+    'cover',
+    'reaction',
+    '1 hour',
+    'slowed',
+    'reverb',
+    'karaoke',
+    'official video',
+    'music video',
+    '4k video',
+    'full video',
+  ];
+
+  return videos
+    .map((v, index) => {
+      const titleLower = (v.title || '').toLowerCase();
+      const artistLower = (v.artist || '').toLowerCase();
+      let score = 0;
+
+      if (artistLower.includes('- topic')) score += 45;
+      if (/\b(full\s+audio|official\s+audio|audio)\b/i.test(titleLower)) {
+        score += 35;
+      }
+      if (/\blyrics?\b/i.test(titleLower)) score += 10;
+
+      for (const term of noisyTerms) {
+        if (titleLower.includes(term) && !qLower.includes(term)) {
+          score -= 30;
+        }
+      }
+
+      return { v, score, index };
+    })
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((item) => item.v);
+}
+
 async function innerTubeSearch(q) {
+  const songQuery = buildAudioSearchQuery(q);
   const [videoRes, playlistRes] = await Promise.all([
-    innerTubePost(q, 'EgIQAQ=='),
+    innerTubePost(songQuery, 'EgIQAQ=='),
     innerTubePost(q, 'EgIQAw==').catch(() => ({})),
   ]);
 
-  const videos = [];
+  const rawVideos = [];
   for (const item of extractInnerTubeItems(videoRes)) {
     const v = item?.videoRenderer;
     const id = v?.videoId;
     const title =
       v?.title?.runs?.map((r) => r.text).join('') || v?.title?.simpleText || '';
     if (id && title) {
-      videos.push({
+      rawVideos.push({
         id,
         title,
         artist:
@@ -157,10 +208,12 @@ async function innerTubeSearch(q) {
           v?.longBylineText?.runs?.[0]?.text ||
           'YouTube Music',
         views: 'YouTube Music',
+        duration: v?.lengthText?.simpleText || '',
       });
-      if (videos.length >= 24) break;
+      if (rawVideos.length >= 24) break;
     }
   }
+  const videos = rankSongSearchResults(rawVideos, q);
 
   const albums = parseInnerTubePlaylists(
     extractInnerTubeItems(playlistRes),
@@ -340,6 +393,7 @@ youtubeRouter.get('/search', async (req, res) => {
     const communityPromise = searchPublicPlaylists(q, { limit: 6 });
     let result;
     try {
+      const songQuery = buildAudioSearchQuery(q);
       const [videoData, playlistData] = await Promise.all([
         ytGet('/search', {
           part: 'snippet',
@@ -347,7 +401,7 @@ youtubeRouter.get('/search', async (req, res) => {
           videoCategoryId: '10',
           videoEmbeddable: 'true',
           maxResults: 24,
-          q,
+          q: songQuery,
         }),
         ytGet('/search', {
           part: 'snippet',
@@ -357,12 +411,12 @@ youtubeRouter.get('/search', async (req, res) => {
         }).catch(() => ({ items: [] })),
       ]);
 
-      const videos = [];
+      const rawVideos = [];
       for (const item of videoData.items || []) {
         const id = item?.id?.videoId;
         const snippet = item?.snippet;
         if (id && snippet) {
-          videos.push({
+          rawVideos.push({
             id,
             title: snippet.title || '',
             artist: snippet.channelTitle || 'YouTube Music',
@@ -370,6 +424,7 @@ youtubeRouter.get('/search', async (req, res) => {
           });
         }
       }
+      const videos = rankSongSearchResults(rawVideos, q);
 
       const albums = [];
       for (const item of playlistData.items || []) {
