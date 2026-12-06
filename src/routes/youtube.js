@@ -223,7 +223,7 @@ async function searchPublicPlaylists(q, { offset = 0, limit = 6 } = {}) {
       },
       include: {
         user: { select: { name: true } },
-        tracks: { orderBy: { addedAt: 'desc' }, take: 50 },
+        tracks: { orderBy: { addedAt: 'asc' }, take: 50 },
       },
       take: 60,
     });
@@ -613,5 +613,278 @@ youtubeRouter.get('/availability/playlists', async (req, res) => {
   } catch (err) {
     console.error('youtube playlist availability error:', err.message);
     return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+function extractSpotifyPlaylistId(input) {
+  const raw = String(input || '').trim();
+  const urlMatch = raw.match(/open\.spotify\.com\/playlist\/([A-Za-z0-9]+)/i);
+  if (urlMatch) return urlMatch[1];
+  const uriMatch = raw.match(/spotify:playlist:([A-Za-z0-9]+)/i);
+  if (uriMatch) return uriMatch[1];
+  if (/^[A-Za-z0-9]{22}$/.test(raw)) return raw;
+  return null;
+}
+
+function normalizeMatchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseDurationSeconds(text) {
+  const parts = String(text || '')
+    .trim()
+    .split(':')
+    .map(Number);
+  if (parts.some((n) => Number.isNaN(n)) || parts.length < 2 || parts.length > 3) {
+    return null;
+  }
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+function scoreYouTubeCandidate(
+  spotifyTitle,
+  spotifyArtist,
+  durationMs,
+  ytTitle,
+  ytChannel,
+  ytDurationText,
+) {
+  const sTitle = normalizeMatchText(spotifyTitle);
+  const sArtist = normalizeMatchText(spotifyArtist);
+  const primaryArtist = normalizeMatchText(
+    String(spotifyArtist || '').split(',')[0],
+  );
+  const yTitle = normalizeMatchText(ytTitle);
+  const yChannel = normalizeMatchText(ytChannel);
+  const yCombined = `${yTitle} ${yChannel}`;
+
+  let score = 0;
+  let titleMatched = false;
+  if (sTitle && yTitle === sTitle) {
+    score += 70;
+    titleMatched = true;
+  } else if (sTitle && yTitle.includes(sTitle)) {
+    score += 55;
+    titleMatched = true;
+  }
+
+  const titleTokens = sTitle.split(' ').filter((t) => t.length >= 2);
+  let matchedTitleTokens = 0;
+  for (const tok of titleTokens) {
+    if (yTitle.includes(tok)) {
+      score += 10;
+      matchedTitleTokens += 1;
+    }
+  }
+  if (titleTokens.length > 0 && matchedTitleTokens === 0 && !titleMatched) {
+    score -= 40;
+  }
+
+  if (primaryArtist && yChannel.includes(primaryArtist)) {
+    score += 40;
+  } else if (sArtist && yCombined.includes(sArtist)) {
+    score += 32;
+  } else if (primaryArtist && yCombined.includes(primaryArtist)) {
+    score += 28;
+  }
+
+  const artistTokens = (primaryArtist || sArtist)
+    .split(' ')
+    .filter((t) => t.length >= 2);
+  for (const tok of artistTokens) {
+    if (yCombined.includes(tok)) score += 6;
+  }
+
+  if (durationMs > 0 && ytDurationText) {
+    const ytSec = parseDurationSeconds(ytDurationText);
+    if (ytSec !== null) {
+      const diff = Math.abs(ytSec - Math.round(durationMs / 1000));
+      if (diff <= 5) score += 25;
+      else if (diff <= 15) score += 12;
+      else if (diff > 120) score -= 30;
+    }
+  }
+
+  if (yChannel.includes('topic') || yTitle.includes('official audio')) {
+    score += 10;
+  }
+  for (const noisy of ['cover', 'reaction', '1 hour', 'slowed', 'reverb', 'karaoke']) {
+    if (yTitle.includes(noisy) && !sTitle.includes(noisy)) {
+      score -= 15;
+    }
+  }
+  return score;
+}
+
+async function findNearestYouTubeTrack({ title, artist, durationMs }) {
+  try {
+    const query = artist ? `${title} - ${artist}` : title;
+    const data = await innerTubePost(query.trim(), 'EgIQAQ==');
+    const items = extractInnerTubeItems(data);
+    let best = null;
+    let bestScore = -Infinity;
+
+    for (let idx = 0; idx < items.length && idx < 8; idx++) {
+      const v = items[idx]?.videoRenderer;
+      const id = v?.videoId;
+      const ytTitle =
+        v?.title?.runs?.map((r) => r.text).join('') || v?.title?.simpleText || '';
+      if (!id || !ytTitle) continue;
+      const ytArtist =
+        v?.ownerText?.runs?.[0]?.text ||
+        v?.longBylineText?.runs?.[0]?.text ||
+        'YouTube Music';
+      const duration = v?.lengthText?.simpleText || '';
+      const score = scoreYouTubeCandidate(
+        title,
+        artist,
+        durationMs,
+        ytTitle,
+        ytArtist,
+        duration,
+      );
+      if (score > bestScore) {
+        bestScore = score;
+        best = {
+          id,
+          title: ytTitle,
+          artist: ytArtist,
+          views: 'YouTube Music',
+          duration,
+        };
+      }
+    }
+    if (best && !best.duration && durationMs) {
+      const totalSec = Math.round(durationMs / 1000);
+      const mins = Math.floor(totalSec / 60);
+      const secs = String(totalSec % 60).padStart(2, '0');
+      best.duration = `${mins}:${secs}`;
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+youtubeRouter.post('/import-spotify', async (req, res) => {
+  try {
+    const playlistId = extractSpotifyPlaylistId(req.body?.url);
+    if (!playlistId) {
+      return res.status(400).json({
+        error: 'Please enter a valid public Spotify playlist URL.',
+      });
+    }
+
+    const response = await fetch(
+      `https://open.spotify.com/embed/playlist/${playlistId}`,
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    if (!response.ok) {
+      return res.status(404).json({
+        error: 'Could not fetch Spotify playlist. Make sure it is public.',
+      });
+    }
+
+    const html = await response.text();
+    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s);
+    if (!match) {
+      return res.status(404).json({
+        error: 'Could not read Spotify playlist data. Make sure it is public.',
+      });
+    }
+
+    const parsed = JSON.parse(match[1]);
+    const entity = parsed?.props?.pageProps?.state?.data?.entity;
+    const rawTracks = Array.isArray(entity?.trackList) ? entity.trackList : [];
+    if (rawTracks.length === 0) {
+      return res.status(404).json({
+        error: 'No tracks found in this Spotify playlist.',
+      });
+    }
+
+    const spotifyTracks = rawTracks
+      .map((t) => ({
+        title: String(t?.title || '').trim(),
+        artist: String(t?.subtitle || '').trim(),
+        durationMs: Number(t?.duration) || 0,
+      }))
+      .filter((t) => t.title.length > 0)
+      .slice(0, 100);
+
+    const playlistName = String(
+      entity?.name || 'Imported Spotify Playlist',
+    ).trim();
+    const shouldStream = req.body?.stream === true;
+    const sendLine = (obj) => {
+      if (shouldStream && !res.writableEnded) {
+        res.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+
+    if (shouldStream) {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('X-Accel-Buffering', 'no');
+      sendLine({
+        type: 'meta',
+        name: playlistName,
+        total: spotifyTracks.length,
+      });
+    }
+
+    const matched = [];
+    const seenIds = new Set();
+    const batchSize = 5;
+    for (let i = 0; i < spotifyTracks.length; i += batchSize) {
+      const batch = spotifyTracks.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map(async (spTrack) => {
+          const ytTrack = await findNearestYouTubeTrack(spTrack);
+          return { spTrack, ytTrack };
+        }),
+      );
+      for (let j = 0; j < results.length; j++) {
+        const { spTrack, ytTrack } = results[j];
+        if (ytTrack && !seenIds.has(ytTrack.id)) {
+          seenIds.add(ytTrack.id);
+          matched.push(ytTrack);
+        }
+        sendLine({
+          type: 'progress',
+          current: Math.min(i + j + 1, spotifyTracks.length),
+          total: spotifyTracks.length,
+          songTitle: spTrack.title,
+        });
+      }
+    }
+
+    const payload = {
+      name: playlistName,
+      totalSpotifyTracks: spotifyTracks.length,
+      matchedCount: matched.length,
+      tracks: matched,
+    };
+    if (shouldStream) {
+      sendLine({ type: 'done', ...payload });
+      return res.end();
+    }
+    return res.json(payload);
+  } catch (err) {
+    console.error('spotify import error:', err.message);
+    if (req.body?.stream === true && res.headersSent) {
+      res.write(
+        `${JSON.stringify({ type: 'error', error: 'Failed to import Spotify playlist.' })}\n`,
+      );
+      return res.end();
+    }
+    return res.status(500).json({ error: 'Failed to import Spotify playlist.' });
   }
 });

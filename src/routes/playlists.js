@@ -30,7 +30,7 @@ playlistsRouter.get('/', async (req, res) => {
       where: { userId: req.auth.userId },
       orderBy: { createdAt: 'desc' },
       include: {
-        tracks: { orderBy: { addedAt: 'desc' } },
+        tracks: { orderBy: { addedAt: 'asc' } },
       },
     });
     return res.json({ playlists: playlists.map(serializePlaylist) });
@@ -39,6 +39,30 @@ playlistsRouter.get('/', async (req, res) => {
     return res.status(500).json({ error: 'Could not load playlists.' });
   }
 });
+
+function normalizeBatchTracks(rawTracks, max = 50) {
+  const list = Array.isArray(rawTracks) ? rawTracks : [];
+  const seenIds = new Set();
+  const validTracks = [];
+  const baseTime = Date.now();
+  for (const item of list.slice(0, max)) {
+    const videoId = String(item?.id || '').trim();
+    const title = String(item?.title || '').trim();
+    if (!videoId || !title || seenIds.has(videoId)) continue;
+    seenIds.add(videoId);
+    validTracks.push({
+      videoId,
+      title,
+      artist: String(item?.artist || 'Youtify Audio').trim() || 'Youtify Audio',
+      views: String(item?.views || 'Youtify Audio').trim() || 'Youtify Audio',
+      duration: String(item?.duration || '').trim(),
+      audioUrl: item?.audioUrl ? String(item.audioUrl) : null,
+      artworkUrl: item?.artworkUrl ? String(item.artworkUrl) : null,
+      addedAt: new Date(baseTime + validTracks.length),
+    });
+  }
+  return validTracks;
+}
 
 playlistsRouter.post('/', async (req, res) => {
   try {
@@ -50,13 +74,18 @@ playlistsRouter.post('/', async (req, res) => {
         .json({ error: 'Playlist name must be 1 to 80 characters.' });
     }
 
+    const validTracks = normalizeBatchTracks(req.body?.tracks, 50);
+
     const created = await prisma.userPlaylist.create({
       data: {
         userId: req.auth.userId,
         name,
         isPublic,
+        ...(validTracks.length > 0
+          ? { tracks: { create: validTracks } }
+          : {}),
       },
-      include: { tracks: true },
+      include: { tracks: { orderBy: { addedAt: 'asc' } } },
     });
     return res.status(201).json({ playlist: serializePlaylist(created) });
   } catch (err) {
@@ -92,7 +121,7 @@ playlistsRouter.patch('/:id', async (req, res) => {
     const updated = await prisma.userPlaylist.update({
       where: { id },
       data,
-      include: { tracks: { orderBy: { addedAt: 'desc' } } },
+      include: { tracks: { orderBy: { addedAt: 'asc' } } },
     });
     return res.json({ playlist: serializePlaylist(updated) });
   } catch (err) {
@@ -111,6 +140,35 @@ playlistsRouter.delete('/:id', async (req, res) => {
   } catch (err) {
     console.error('delete playlist error:', err);
     return res.status(500).json({ error: 'Could not delete playlist.' });
+  }
+});
+
+playlistsRouter.post('/:id/tracks/batch', async (req, res) => {
+  try {
+    const playlistId = String(req.params.id || '').trim();
+    const playlist = await prisma.userPlaylist.findFirst({
+      where: { id: playlistId, userId: req.auth.userId },
+    });
+    if (!playlist) {
+      return res.status(404).json({ error: 'Playlist not found.' });
+    }
+
+    const validTracks = normalizeBatchTracks(req.body?.tracks, 50);
+    if (validTracks.length > 0) {
+      await prisma.userPlaylistTrack.createMany({
+        data: validTracks.map((t) => ({ ...t, playlistId })),
+        skipDuplicates: true,
+      });
+    }
+
+    const updated = await prisma.userPlaylist.findUnique({
+      where: { id: playlistId },
+      include: { tracks: { orderBy: { addedAt: 'asc' } } },
+    });
+    return res.json({ playlist: serializePlaylist(updated) });
+  } catch (err) {
+    console.error('batch add playlist tracks error:', err);
+    return res.status(500).json({ error: 'Could not add tracks to playlist.' });
   }
 });
 
