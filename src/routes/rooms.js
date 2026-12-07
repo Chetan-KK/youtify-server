@@ -173,6 +173,15 @@ roomsRouter.post('/', requireAuth, roomCreateLimiter, (req, res) => {
   return res.status(201).json({ room: serializeRoom(room) });
 });
 
+roomsRouter.get('/:code', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = rooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Room not found or has ended.' });
+  }
+  return res.json({ room: serializeRoom(room) });
+});
+
 roomsRouter.post('/:code/join', roomJoinLimiter, (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
   const room = rooms.get(code);
