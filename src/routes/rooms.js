@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { requireAuth } from '../middleware/auth.js';
+import { prisma } from '../lib/prisma.js';
 import { verifyToken } from '../lib/security.js';
 
 export const roomsRouter = Router();
@@ -81,6 +82,7 @@ function serializeRoom(room) {
     members: [...room.members.values()].map((m) => ({
       id: m.id,
       name: m.name,
+      avatarUrl: m.avatarUrl ?? null,
       isOwner: m.id === room.ownerId,
     })),
   };
@@ -120,7 +122,7 @@ function getOptionalUser(req) {
   }
 }
 
-roomsRouter.post('/', requireAuth, roomCreateLimiter, (req, res) => {
+roomsRouter.post('/', requireAuth, roomCreateLimiter, async (req, res) => {
   const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
   const queue = [];
   const seen = new Set();
@@ -151,6 +153,19 @@ roomsRouter.post('/', requireAuth, roomCreateLimiter, (req, res) => {
       .trim()
       .slice(0, 40) || 'Host';
 
+  let ownerAvatarUrl =
+    typeof req.body?.ownerAvatarUrl === 'string' &&
+    req.body.ownerAvatarUrl.trim()
+      ? req.body.ownerAvatarUrl.trim()
+      : null;
+  try {
+    const dbUser = await prisma.user.findUnique({
+      where: { id: req.auth.userId },
+      select: { avatarUrl: true },
+    });
+    if (dbUser) ownerAvatarUrl = dbUser.avatarUrl ?? null;
+  } catch {}
+
   const room = {
     code,
     title,
@@ -164,7 +179,10 @@ roomsRouter.post('/', requireAuth, roomCreateLimiter, (req, res) => {
     lastActivityAt: now,
     lastSeekAt: 0,
     members: new Map([
-      [req.auth.userId, { id: req.auth.userId, name: ownerName }],
+      [
+        req.auth.userId,
+        { id: req.auth.userId, name: ownerName, avatarUrl: ownerAvatarUrl },
+      ],
     ]),
     clients: new Set(),
   };
@@ -182,7 +200,7 @@ roomsRouter.get('/:code', (req, res) => {
   return res.json({ room: serializeRoom(room) });
 });
 
-roomsRouter.post('/:code/join', roomJoinLimiter, (req, res) => {
+roomsRouter.post('/:code/join', roomJoinLimiter, async (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
   const room = rooms.get(code);
   if (!room) {
@@ -205,7 +223,25 @@ roomsRouter.post('/:code/join', roomJoinLimiter, (req, res) => {
       .json({ error: `Room is full (max ${MAX_MEMBERS} users).` });
   }
 
-  room.members.set(memberId, { id: memberId, name: memberName });
+  let memberAvatarUrl =
+    typeof req.body?.avatarUrl === 'string' && req.body.avatarUrl.trim()
+      ? req.body.avatarUrl.trim()
+      : null;
+  if (authUser?.userId) {
+    try {
+      const dbUser = await prisma.user.findUnique({
+        where: { id: authUser.userId },
+        select: { avatarUrl: true },
+      });
+      if (dbUser) memberAvatarUrl = dbUser.avatarUrl ?? null;
+    } catch {}
+  }
+
+  room.members.set(memberId, {
+    id: memberId,
+    name: memberName,
+    avatarUrl: memberAvatarUrl,
+  });
   room.lastActivityAt = Date.now();
   broadcastRoom(room, 'state', serializeRoom(room));
   return res.json({ memberId, room: serializeRoom(room) });
