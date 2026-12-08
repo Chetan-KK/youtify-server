@@ -287,6 +287,24 @@ roomsRouter.post('/:code/state', requireAuth, roomMutationLimiter, (req, res) =>
     return res.status(429).json({ error: 'Seek throttled.' });
   }
 
+  if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+    room.title = req.body.title.trim().slice(0, 80);
+  }
+  if (Array.isArray(req.body?.queue)) {
+    const nextQueue = [];
+    const seen = new Set();
+    for (const item of req.body.queue.slice(0, MAX_QUEUE_TRACKS)) {
+      const clean = sanitizeTrack(item);
+      if (clean && !seen.has(clean.id)) {
+        seen.add(clean.id);
+        nextQueue.push(clean);
+      }
+    }
+    if (nextQueue.length > 0) {
+      room.queue = nextQueue;
+      room.currentIndex = 0;
+    }
+  }
   if (req.body?.currentIndex !== undefined) {
     const idx = Number(req.body.currentIndex);
     if (Number.isInteger(idx) && idx >= 0 && idx < room.queue.length) {
