@@ -14,6 +14,7 @@ model User {
   passwordHash   String
   emailVerified  Boolean         @default(true)
   playedCount    Int             @default(0)
+  avatarUrl      String?
   favorites      Favorite[]
   likedPlaylists LikedPlaylist[]
   userPlaylists  UserPlaylist[]

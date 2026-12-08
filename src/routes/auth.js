@@ -373,15 +373,48 @@ authRouter.get('/me', requireAuth, async (req, res) => {
 
 authRouter.patch('/me', requireAuth, async (req, res) => {
   try {
-    const name = String(req.body?.name || '').trim();
-    if (name.length < 2 || name.length > 60) {
-      return res.status(400).json({
-        error: 'Display name must be between 2 and 60 characters.',
-      });
+    const data = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name || '').trim();
+      if (name.length < 2 || name.length > 60) {
+        return res.status(400).json({
+          error: 'Display name must be between 2 and 60 characters.',
+        });
+      }
+      data.name = name;
+    }
+    if (req.body?.avatarUrl !== undefined) {
+      const rawUrl = String(req.body.avatarUrl ?? '').trim();
+      if (!rawUrl) {
+        data.avatarUrl = null;
+      } else {
+        if (rawUrl.length > 1000) {
+          return res.status(400).json({
+            error: 'Image link is too long.',
+          });
+        }
+        let parsed;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          return res.status(400).json({
+            error: 'Please enter a valid http/https image link.',
+          });
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return res.status(400).json({
+            error: 'Please enter a valid http/https image link.',
+          });
+        }
+        data.avatarUrl = parsed.toString();
+      }
+    }
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({ error: 'Nothing to update.' });
     }
     const user = await prisma.user.update({
       where: { id: req.auth.userId },
-      data: { name },
+      data,
     });
     return res.json({ user: serializeUser(user) });
   } catch (err) {
