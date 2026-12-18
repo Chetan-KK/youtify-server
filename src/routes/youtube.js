@@ -753,13 +753,42 @@ youtubeRouter.get('/availability/playlists', async (req, res) => {
   }
 });
 
-function extractSpotifyPlaylistId(input) {
+function extractSpotifyCollection(input) {
   const raw = String(input || '').trim();
-  const urlMatch = raw.match(/open\.spotify\.com\/playlist\/([A-Za-z0-9]+)/i);
-  if (urlMatch) return urlMatch[1];
-  const uriMatch = raw.match(/spotify:playlist:([A-Za-z0-9]+)/i);
-  if (uriMatch) return uriMatch[1];
-  if (/^[A-Za-z0-9]{22}$/.test(raw)) return raw;
+  const urlMatch = raw.match(
+    /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album)\/([A-Za-z0-9]+)/i,
+  );
+  if (urlMatch) {
+    return { type: urlMatch[1].toLowerCase(), id: urlMatch[2] };
+  }
+  const uriMatch = raw.match(/spotify:(playlist|album):([A-Za-z0-9]+)/i);
+  if (uriMatch) {
+    return { type: uriMatch[1].toLowerCase(), id: uriMatch[2] };
+  }
+  if (/^[A-Za-z0-9]{22}$/.test(raw)) {
+    return { type: 'playlist', id: raw };
+  }
+  return null;
+}
+
+async function resolveSpotifyCollection(input) {
+  const direct = extractSpotifyCollection(input);
+  if (direct) return direct;
+  const shortMatch = String(input || '').match(
+    /https?:\/\/(?:spotify\.link|spotify\.app\.link|spoti\.fi)\/[^\s]+/i,
+  );
+  if (!shortMatch) return null;
+  try {
+    const res = await fetch(shortMatch[0], {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    const fromFinalUrl = extractSpotifyCollection(res.url);
+    if (fromFinalUrl) return fromFinalUrl;
+    const html = await res.text();
+    const fromHtml = extractSpotifyCollection(html);
+    if (fromHtml) return fromHtml;
+  } catch {}
   return null;
 }
 
@@ -1190,44 +1219,87 @@ async function fetchSpotifyRemainingTracks(
   }
 }
 
+async function fetchSpotifyEmbedData(rawUrl) {
+  const collection = await resolveSpotifyCollection(rawUrl);
+  if (!collection) {
+    const err = new Error(
+      'Please enter a valid public Spotify playlist or album URL.',
+    );
+    err.status = 400;
+    throw err;
+  }
+
+  const response = await fetch(
+    `https://open.spotify.com/embed/${collection.type}/${collection.id}`,
+    {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(10000),
+    },
+  );
+  if (!response.ok) {
+    const err = new Error(
+      `Could not fetch Spotify ${collection.type}. Make sure it is public.`,
+    );
+    err.status = 404;
+    throw err;
+  }
+
+  const html = await response.text();
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s);
+  if (!match) {
+    const err = new Error(
+      `Could not read Spotify ${collection.type} data. Make sure it is public.`,
+    );
+    err.status = 404;
+    throw err;
+  }
+
+  const parsed = JSON.parse(match[1]);
+  const entity = parsed?.props?.pageProps?.state?.data?.entity;
+  const rawTracks = Array.isArray(entity?.trackList) ? entity.trackList : [];
+  if (rawTracks.length === 0) {
+    const err = new Error(`No tracks found in this Spotify ${collection.type}.`);
+    err.status = 404;
+    throw err;
+  }
+
+  const coverUrl =
+    entity?.coverArt?.sources?.[0]?.url ||
+    entity?.images?.[0]?.url ||
+    null;
+
+  return {
+    collectionType: collection.type,
+    playlistId: collection.id,
+    parsed,
+    entity,
+    rawTracks,
+    coverUrl,
+  };
+}
+
+youtubeRouter.post('/spotify-preview', async (req, res) => {
+  try {
+    const { playlistId, entity, rawTracks, coverUrl } =
+      await fetchSpotifyEmbedData(req.body?.url);
+    return res.json({
+      playlistId,
+      name: String(entity?.name || 'Spotify Playlist').trim(),
+      ownerName: String(entity?.subtitle || '').trim(),
+      coverUrl,
+      trackCount: rawTracks.length,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({
+      error: err.message || 'Could not load Spotify playlist info.',
+    });
+  }
+});
+
 youtubeRouter.post('/import-spotify', async (req, res) => {
   try {
-    const playlistId = extractSpotifyPlaylistId(req.body?.url);
-    if (!playlistId) {
-      return res.status(400).json({
-        error: 'Please enter a valid public Spotify playlist URL.',
-      });
-    }
-
-    const response = await fetch(
-      `https://open.spotify.com/embed/playlist/${playlistId}`,
-      {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(10000),
-      },
-    );
-    if (!response.ok) {
-      return res.status(404).json({
-        error: 'Could not fetch Spotify playlist. Make sure it is public.',
-      });
-    }
-
-    const html = await response.text();
-    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s);
-    if (!match) {
-      return res.status(404).json({
-        error: 'Could not read Spotify playlist data. Make sure it is public.',
-      });
-    }
-
-    const parsed = JSON.parse(match[1]);
-    const entity = parsed?.props?.pageProps?.state?.data?.entity;
-    const rawTracks = Array.isArray(entity?.trackList) ? entity.trackList : [];
-    if (rawTracks.length === 0) {
-      return res.status(404).json({
-        error: 'No tracks found in this Spotify playlist.',
-      });
-    }
+    const { collectionType, playlistId, parsed, entity, rawTracks } =
+      await fetchSpotifyEmbedData(req.body?.url);
 
     const spotifyTracks = rawTracks
       .map((t) => ({
@@ -1239,7 +1311,13 @@ youtubeRouter.post('/import-spotify', async (req, res) => {
 
     const sessionToken =
       parsed?.props?.pageProps?.state?.settings?.session?.accessToken;
-    await fetchSpotifyRemainingTracks(playlistId, sessionToken, spotifyTracks);
+    if (collectionType === 'playlist') {
+      await fetchSpotifyRemainingTracks(
+        playlistId,
+        sessionToken,
+        spotifyTracks,
+      );
+    }
 
     if (spotifyTracks.length > 5000) {
       spotifyTracks.length = 5000;
