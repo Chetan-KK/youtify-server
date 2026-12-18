@@ -3,6 +3,7 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { requireAuth } from '../middleware/auth.js';
 import { prisma } from '../lib/prisma.js';
+import { isFcmConfigured, sendFcmNotification } from '../lib/fcm.js';
 import { verifyToken } from '../lib/security.js';
 
 export const roomsRouter = Router();
@@ -245,6 +246,92 @@ roomsRouter.post('/:code/join', roomJoinLimiter, async (req, res) => {
   room.lastActivityAt = Date.now();
   broadcastRoom(room, 'state', serializeRoom(room));
   return res.json({ memberId, room: serializeRoom(room) });
+});
+
+roomsRouter.post('/:code/invite', requireAuth, async (req, res) => {
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found or has ended.' });
+    }
+    const friendId = String(req.body?.friendId || '').trim();
+    if (!friendId) {
+      return res.status(400).json({ error: 'Friend ID is required.' });
+    }
+    if (!isFcmConfigured()) {
+      return res.status(503).json({
+        error: 'Push notifications are not configured on the server yet.',
+      });
+    }
+
+    const userId = req.auth.userId;
+    const friendship = await prisma.friendship.findFirst({
+      where: {
+        status: 'accepted',
+        OR: [
+          { requesterId: userId, addresseeId: friendId },
+          { requesterId: friendId, addresseeId: userId },
+        ],
+      },
+    });
+    if (!friendship) {
+      return res.status(403).json({ error: 'You can only invite friends.' });
+    }
+
+    const [sender, friend] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { name: true },
+      }),
+      prisma.user.findUnique({
+        where: { id: friendId },
+        select: { id: true, name: true, fcmToken: true },
+      }),
+    ]);
+
+    if (!friend) {
+      return res.status(404).json({ error: 'Friend not found.' });
+    }
+    if (!friend.fcmToken) {
+      return res.status(400).json({
+        error: `${friend.name} has not enabled notifications yet.`,
+      });
+    }
+
+    const senderName = sender?.name || room.ownerName || 'A friend';
+    const result = await sendFcmNotification({
+      token: friend.fcmToken,
+      title: `${senderName} invited you to a Room`,
+      body: `Tap to join "${room.title}" (${room.code})`,
+      data: {
+        type: 'room_invite',
+        roomCode: room.code,
+        senderName,
+        roomTitle: room.title,
+      },
+    });
+
+    if (!result.ok) {
+      if (result.unregistered) {
+        await prisma.user.update({
+          where: { id: friend.id },
+          data: { fcmToken: null },
+        });
+        return res.status(400).json({
+          error: `${friend.name}'s notification token expired. Ask them to reopen the app.`,
+        });
+      }
+      return res.status(502).json({
+        error: result.error || 'Could not send invite notification.',
+      });
+    }
+
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('room invite error:', err);
+    return res.status(500).json({ error: 'Could not send room invite.' });
+  }
 });
 
 roomsRouter.post('/:code/leave', (req, res) => {

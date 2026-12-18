@@ -469,3 +469,22 @@ authRouter.post('/played', requireAuth, async (req, res) => {
     return res.status(500).json({ error: 'Could not update played count.' });
   }
 });
+
+authRouter.post('/fcm-token', requireAuth, async (req, res) => {
+  try {
+    const raw = req.body?.token;
+    const token =
+      typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+    if (token && token.length > 512) {
+      return res.status(400).json({ error: 'Invalid FCM token.' });
+    }
+    await prisma.user.update({
+      where: { id: req.auth.userId },
+      data: { fcmToken: token },
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('update fcm token error:', err);
+    return res.status(500).json({ error: 'Could not update notification token.' });
+  }
+});
