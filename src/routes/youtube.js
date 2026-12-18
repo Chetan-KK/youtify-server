@@ -756,12 +756,12 @@ youtubeRouter.get('/availability/playlists', async (req, res) => {
 function extractSpotifyCollection(input) {
   const raw = String(input || '').trim();
   const urlMatch = raw.match(
-    /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album)\/([A-Za-z0-9]+)/i,
+    /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|artist)\/([A-Za-z0-9]+)/i,
   );
   if (urlMatch) {
     return { type: urlMatch[1].toLowerCase(), id: urlMatch[2] };
   }
-  const uriMatch = raw.match(/spotify:(playlist|album):([A-Za-z0-9]+)/i);
+  const uriMatch = raw.match(/spotify:(playlist|album|artist):([A-Za-z0-9]+)/i);
   if (uriMatch) {
     return { type: uriMatch[1].toLowerCase(), id: uriMatch[2] };
   }
@@ -1223,7 +1223,7 @@ async function fetchSpotifyEmbedData(rawUrl) {
   const collection = await resolveSpotifyCollection(rawUrl);
   if (!collection) {
     const err = new Error(
-      'Please enter a valid public Spotify playlist or album URL.',
+      'Please enter a valid public Spotify playlist, album, or artist URL.',
     );
     err.status = 400;
     throw err;
