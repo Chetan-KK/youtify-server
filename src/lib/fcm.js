@@ -1,7 +1,30 @@
+import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 
 let cachedAccessToken = null;
 let cachedAccessTokenExpiresAt = 0;
+
+function normalizePrivateKey(raw) {
+  let pem = String(raw || '')
+    .replace(/\\n/g, '\n')
+    .replace(/\r/g, '')
+    .trim();
+  pem = pem
+    .replace(/-----BEGIN\s*PRIVATE\s*KEY-----/gi, '-----BEGIN PRIVATE KEY-----')
+    .replace(/-----END\s*PRIVATE\s*KEY-----/gi, '-----END PRIVATE KEY-----')
+    .replace(
+      /-----BEGIN\s*RSA\s*PRIVATE\s*KEY-----/gi,
+      '-----BEGIN RSA PRIVATE KEY-----',
+    )
+    .replace(
+      /-----END\s*RSA\s*PRIVATE\s*KEY-----/gi,
+      '-----END RSA PRIVATE KEY-----',
+    );
+  pem = pem
+    .replace(/(-----BEGIN [A-Z ]+-----)\s*/g, '$1\n')
+    .replace(/\s*(-----END [A-Z ]+-----)/g, '\n$1');
+  return crypto.createPrivateKey({ key: pem, format: 'pem' });
+}
 
 function getFirebaseCredentials() {
   const rawJson = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
@@ -15,7 +38,7 @@ function getFirebaseCredentials() {
         return {
           projectId: parsed.project_id,
           clientEmail: parsed.client_email,
-          privateKey: String(parsed.private_key).replace(/\\n/g, '\n'),
+          privateKey: normalizePrivateKey(parsed.private_key),
         };
       }
     } catch (err) {
@@ -25,11 +48,13 @@ function getFirebaseCredentials() {
 
   const projectId = String(process.env.FIREBASE_PROJECT_ID || '').trim();
   const clientEmail = String(process.env.FIREBASE_CLIENT_EMAIL || '').trim();
-  const privateKey = String(process.env.FIREBASE_PRIVATE_KEY || '')
-    .replace(/\\n/g, '\n')
-    .trim();
-  if (projectId && clientEmail && privateKey) {
-    return { projectId, clientEmail, privateKey };
+  const rawPrivateKey = String(process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  if (projectId && clientEmail && rawPrivateKey) {
+    return {
+      projectId,
+      clientEmail,
+      privateKey: normalizePrivateKey(rawPrivateKey),
+    };
   }
   return null;
 }
