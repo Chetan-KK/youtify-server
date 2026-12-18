@@ -165,20 +165,48 @@ authRouter.post('/verify-otp', async (req, res) => {
   }
 });
 
+const DISPLAY_NAME_REGEX = /^[a-zA-Z.-]+$/;
+
+async function validateDisplayName(rawName, { excludeUserId } = {}) {
+  const name = String(rawName || '').trim();
+  if (name.length < 2 || name.length > 60) {
+    return {
+      error: 'Display name must be between 2 and 60 characters.',
+      status: 400,
+    };
+  }
+  if (!DISPLAY_NAME_REGEX.test(name)) {
+    return {
+      error: 'Display name can only use a-z, A-Z, . and - (no spaces).',
+      status: 400,
+    };
+  }
+  const existing = await prisma.user.findFirst({
+    where: {
+      name: { equals: name, mode: 'insensitive' },
+      ...(excludeUserId ? { id: { not: excludeUserId } } : {}),
+    },
+    select: { id: true },
+  });
+  if (existing) {
+    return { error: 'That display name is already taken.', status: 409 };
+  }
+  return { name };
+}
+
 authRouter.post('/register', async (req, res) => {
   try {
     const verificationToken = String(req.body?.verificationToken || '');
-    const name = String(req.body?.name || '').trim();
     const password = String(req.body?.password || '');
 
     if (!verificationToken) {
       return res.status(400).json({ error: 'Email verification is required.' });
     }
-    if (name.length < 2 || name.length > 60) {
-      return res.status(400).json({
-        error: 'Display name must be between 2 and 60 characters.',
-      });
+    const nameCheck = await validateDisplayName(req.body?.name);
+    if (nameCheck.error) {
+      return res.status(nameCheck.status).json({ error: nameCheck.error });
     }
+    const name = nameCheck.name;
     if (password.length < 8) {
       return res.status(400).json({
         error: 'Password must be at least 8 characters.',
@@ -375,13 +403,13 @@ authRouter.patch('/me', requireAuth, async (req, res) => {
   try {
     const data = {};
     if (req.body?.name !== undefined) {
-      const name = String(req.body.name || '').trim();
-      if (name.length < 2 || name.length > 60) {
-        return res.status(400).json({
-          error: 'Display name must be between 2 and 60 characters.',
-        });
+      const nameCheck = await validateDisplayName(req.body.name, {
+        excludeUserId: req.auth.userId,
+      });
+      if (nameCheck.error) {
+        return res.status(nameCheck.status).json({ error: nameCheck.error });
       }
-      data.name = name;
+      data.name = nameCheck.name;
     }
     if (req.body?.avatarUrl !== undefined) {
       const rawUrl = String(req.body.avatarUrl ?? '').trim();
@@ -418,6 +446,11 @@ authRouter.patch('/me', requireAuth, async (req, res) => {
     });
     return res.json({ user: serializeUser(user) });
   } catch (err) {
+    if (err?.code === 'P2002') {
+      return res
+        .status(409)
+        .json({ error: 'That display name is already taken.' });
+    }
     console.error('update me error:', err);
     return res.status(500).json({ error: 'Could not update profile.' });
   }

@@ -10,7 +10,7 @@ datasource db {
 model User {
   id             String          @id @default(cuid())
   email          String          @unique
-  name           String
+  name           String          @unique
   passwordHash   String
   emailVerified  Boolean         @default(true)
   playedCount    Int             @default(0)

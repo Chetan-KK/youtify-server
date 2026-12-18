@@ -439,6 +439,52 @@ async function ytGet(path, params) {
   return body;
 }
 
+const suggestCache = new Map();
+const SUGGEST_CACHE_TTL_MS = 10 * 60 * 1000;
+
+youtubeRouter.get('/suggest', async (req, res) => {
+  try {
+    const q = String(req.query?.q || '').trim();
+    if (q.length < 2 || q.length > 80 || /^https?:\/\//i.test(q)) {
+      return res.json({ suggestions: [] });
+    }
+    const key = q.toLowerCase();
+    const cached = suggestCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json({ suggestions: cached.items });
+    }
+
+    const url =
+      'https://suggestqueries.google.com/complete/search?' +
+      new URLSearchParams({ client: 'firefox', ds: 'yt', q }).toString();
+    const response = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) {
+      return res.json({ suggestions: [] });
+    }
+    const data = await response.json();
+    const rawList = Array.isArray(data?.[1]) ? data[1] : [];
+    const items = rawList
+      .map((s) => String(s || '').trim())
+      .filter((s) => s.length > 0)
+      .slice(0, 8);
+
+    if (suggestCache.size > 200) {
+      const oldestKey = suggestCache.keys().next().value;
+      if (oldestKey !== undefined) suggestCache.delete(oldestKey);
+    }
+    suggestCache.set(key, {
+      items,
+      expiresAt: Date.now() + SUGGEST_CACHE_TTL_MS,
+    });
+    return res.json({ suggestions: items });
+  } catch {
+    return res.json({ suggestions: [] });
+  }
+});
+
 youtubeRouter.get('/search', async (req, res) => {
   try {
     const q = String(req.query?.q || '').trim();
