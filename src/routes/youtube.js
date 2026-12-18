@@ -143,47 +143,74 @@ function buildAudioSearchQuery(q) {
   return `${q} audio`;
 }
 
-function rankSongSearchResults(videos, rawQuery) {
-  const qLower = String(rawQuery || '').toLowerCase();
-  const noisyTerms = [
-    'live',
-    'concert',
-    'reprise',
-    'remix',
-    'cover',
-    'reaction',
-    '1 hour',
-    'slowed',
-    'reverb',
-    'karaoke',
-    'official video',
-    'music video',
-    '4k video',
-    'full video',
-  ];
+const UNWANTED_SONG_VARIANTS = [
+  'lyric',
+  'lyrics',
+  'lyrical',
+  'status',
+  'ringtone',
+  'shorts',
+  'live',
+  'concert',
+  'reprise',
+  'remix',
+  'cover',
+  'reaction',
+  '1 hour',
+  'slowed',
+  'reverb',
+  'lofi',
+  'lo fi',
+  'sped up',
+  'nightcore',
+  '8d',
+  'bass boosted',
+  'karaoke',
+  'mashup',
+  'unplugged',
+  'acoustic',
+  'instrumental',
+  'tribute',
+  'parody',
+  'teaser',
+  'trailer',
+  'official video',
+  'music video',
+  '4k video',
+  'full video',
+];
 
-  return videos
+function rankSongSearchResults(videos, rawQuery) {
+  const qLower = normalizeMatchText(rawQuery);
+  const scored = videos
     .map((v, index) => {
-      const titleLower = (v.title || '').toLowerCase();
-      const artistLower = (v.artist || '').toLowerCase();
+      const titleLower = normalizeMatchText(v.title);
+      const artistLower = normalizeMatchText(v.artist);
+      const combined = `${titleLower} ${artistLower}`;
       let score = 0;
 
-      if (artistLower.includes('- topic')) score += 45;
-      if (/\b(full\s+audio|official\s+audio|audio)\b/i.test(titleLower)) {
+      if (artistLower.endsWith('topic') || artistLower.includes(' topic')) {
+        score += 50;
+      }
+      if (/\b(full\s+audio|official\s+audio)\b/i.test(v.title || '')) {
         score += 35;
       }
-      if (/\blyrics?\b/i.test(titleLower)) score += 10;
 
-      for (const term of noisyTerms) {
-        if (titleLower.includes(term) && !qLower.includes(term)) {
-          score -= 30;
+      let hasNoise = false;
+      for (const term of UNWANTED_SONG_VARIANTS) {
+        if (combined.includes(term) && !qLower.includes(term)) {
+          score -= 80;
+          hasNoise = true;
         }
       }
 
-      return { v, score, index };
+      return { v, score, index, hasNoise };
     })
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .map((item) => item.v);
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  const cleanOnly = scored.filter((item) => !item.hasNoise);
+  const finalList = cleanOnly.length >= 5 ? cleanOnly : scored;
+  return finalList.map((item) => item.v);
 }
 
 async function innerTubeSearch(q) {
@@ -283,37 +310,76 @@ async function searchPublicPlaylists(q, { offset = 0, limit = 6 } = {}) {
 
     const scored = candidates
       .map((pl) => {
-        const nameLower = (pl.name || '').toLowerCase();
-        const ownerLower = (pl.user?.name || '').toLowerCase();
+        const nameLower = normalizeMatchText(pl.name);
+        const ownerLower = normalizeMatchText(pl.user?.name);
+        const normQuery = normalizeMatchText(q);
+        const normTokens = normQuery.split(' ').filter((t) => t.length >= 2);
         let score = 0;
+        let isNearSearch = false;
 
-        if (nameLower === normalized) score += 100;
-        else if (nameLower.startsWith(normalized)) score += 60;
-        else if (nameLower.includes(normalized)) score += 40;
+        if (normQuery && nameLower === normQuery) {
+          score += 100;
+          isNearSearch = true;
+        } else if (normQuery && nameLower.startsWith(normQuery)) {
+          score += 70;
+          isNearSearch = true;
+        } else if (normQuery && nameLower.includes(normQuery)) {
+          score += 50;
+          isNearSearch = true;
+        }
 
-        if (ownerLower.includes(normalized)) score += 20;
+        if (normQuery && ownerLower.includes(normQuery)) {
+          score += 30;
+          isNearSearch = true;
+        }
 
-        for (const token of tokens) {
-          if (nameLower.includes(token)) score += 15;
-          if (ownerLower.includes(token)) score += 8;
+        let nameTokenHits = 0;
+        let ownerTokenHits = 0;
+        for (const token of normTokens) {
+          if (nameLower.includes(token)) {
+            score += 15;
+            nameTokenHits += 1;
+          }
+          if (ownerLower.includes(token)) {
+            score += 8;
+            ownerTokenHits += 1;
+          }
+        }
+        const requiredTokenHits =
+          normTokens.length <= 1 ? 1 : Math.ceil(normTokens.length * 0.6);
+        if (
+          normTokens.length > 0 &&
+          (nameTokenHits >= requiredTokenHits ||
+            ownerTokenHits >= requiredTokenHits)
+        ) {
+          isNearSearch = true;
         }
 
         let exactTrackHits = 0;
-        let tokenTrackHits = 0;
+        let strongTrackHits = 0;
         for (const t of pl.tracks) {
-          const hay = `${t.title} ${t.artist}`.toLowerCase();
-          if (hay.includes(normalized)) {
+          const hay = normalizeMatchText(`${t.title} ${t.artist}`);
+          if (normQuery && hay.includes(normQuery)) {
             exactTrackHits += 1;
-          } else if (tokens.some((tok) => hay.includes(tok))) {
-            tokenTrackHits += 1;
+          } else if (normTokens.length >= 2) {
+            const hits = normTokens.filter((tok) => hay.includes(tok)).length;
+            if (hits >= requiredTokenHits) {
+              strongTrackHits += 1;
+            }
           }
         }
-        score += Math.min(exactTrackHits * 12, 36);
-        score += Math.min(tokenTrackHits * 5, 20);
+        score += Math.min(exactTrackHits * 18, 54);
+        score += Math.min(strongTrackHits * 10, 30);
 
-        return { pl, score };
+        if (exactTrackHits >= 1 && (normQuery.length >= 4 || exactTrackHits >= 2)) {
+          isNearSearch = true;
+        } else if (strongTrackHits >= 2) {
+          isNearSearch = true;
+        }
+
+        return { pl, score, isNearSearch };
       })
-      .filter((item) => item.score > 0)
+      .filter((item) => item.isNearSearch && item.score >= 25)
       .sort(
         (a, b) =>
           b.score - a.score || b.pl.tracks.length - a.pl.tracks.length,
@@ -391,18 +457,12 @@ youtubeRouter.get('/search', async (req, res) => {
     }
 
     const communityPromise = searchPublicPlaylists(q, { limit: 6 });
+    const musicSongsPromise = fetchYouTubeMusicSongCandidates(q, 20);
     let result;
     try {
       const songQuery = buildAudioSearchQuery(q);
-      const [videoData, playlistData] = await Promise.all([
-        ytGet('/search', {
-          part: 'snippet',
-          type: 'video',
-          videoCategoryId: '10',
-          videoEmbeddable: 'true',
-          maxResults: 24,
-          q: songQuery,
-        }),
+      const [musicSongs, playlistData] = await Promise.all([
+        musicSongsPromise,
         ytGet('/search', {
           part: 'snippet',
           type: 'playlist',
@@ -411,20 +471,42 @@ youtubeRouter.get('/search', async (req, res) => {
         }).catch(() => ({ items: [] })),
       ]);
 
-      const rawVideos = [];
-      for (const item of videoData.items || []) {
-        const id = item?.id?.videoId;
-        const snippet = item?.snippet;
-        if (id && snippet) {
-          rawVideos.push({
-            id,
-            title: snippet.title || '',
-            artist: snippet.channelTitle || 'YouTube Music',
+      let videos;
+      if (musicSongs.length > 0) {
+        videos = rankSongSearchResults(
+          musicSongs.map((c) => ({
+            id: c.id,
+            title: c.ytTitle,
+            artist: c.ytArtist,
             views: 'YouTube Music',
-          });
+            duration: c.duration,
+          })),
+          q,
+        );
+      } else {
+        const videoData = await ytGet('/search', {
+          part: 'snippet',
+          type: 'video',
+          videoCategoryId: '10',
+          videoEmbeddable: 'true',
+          maxResults: 24,
+          q: songQuery,
+        });
+        const rawVideos = [];
+        for (const item of videoData.items || []) {
+          const id = item?.id?.videoId;
+          const snippet = item?.snippet;
+          if (id && snippet) {
+            rawVideos.push({
+              id,
+              title: snippet.title || '',
+              artist: snippet.channelTitle || 'YouTube Music',
+              views: 'YouTube Music',
+            });
+          }
         }
+        videos = rankSongSearchResults(rawVideos, q);
       }
-      const videos = rankSongSearchResults(rawVideos, q);
 
       const albums = [];
       for (const item of playlistData.items || []) {
@@ -689,6 +771,14 @@ function normalizeMatchText(str) {
     .trim();
 }
 
+function cleanSpotifyTitleForSearch(title) {
+  return String(title || '')
+    .replace(/\s*[\(\[]\s*(?:feat\.?|ft\.?|with|from\s+["']?[^)\]]*["']?|remaster(?:ed)?(?:\s+\d{4})?)\s*[^)\]]*[\)\]]/gi, '')
+    .replace(/\s*-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|from\s+["']?.*|original\s+motion\s+picture\s+soundtrack|radio\s+edit|single\s+version)\s*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function parseDurationSeconds(text) {
   const parts = String(text || '')
     .trim()
@@ -708,22 +798,25 @@ function scoreYouTubeCandidate(
   ytTitle,
   ytChannel,
   ytDurationText,
+  { isMusicSong = false } = {},
 ) {
-  const sTitle = normalizeMatchText(spotifyTitle);
+  const rawSTitle = normalizeMatchText(spotifyTitle);
+  const sTitle = normalizeMatchText(cleanSpotifyTitleForSearch(spotifyTitle)) || rawSTitle;
   const sArtist = normalizeMatchText(spotifyArtist);
   const primaryArtist = normalizeMatchText(
     String(spotifyArtist || '').split(',')[0],
   );
   const yTitle = normalizeMatchText(ytTitle);
+  const yCleanTitle = normalizeMatchText(cleanSpotifyTitleForSearch(ytTitle)) || yTitle;
   const yChannel = normalizeMatchText(ytChannel);
   const yCombined = `${yTitle} ${yChannel}`;
 
-  let score = 0;
+  let score = isMusicSong ? 45 : 0;
   let titleMatched = false;
-  if (sTitle && yTitle === sTitle) {
-    score += 70;
+  if (sTitle && (yTitle === sTitle || yCleanTitle === sTitle || (rawSTitle && yTitle === rawSTitle))) {
+    score += 85;
     titleMatched = true;
-  } else if (sTitle && yTitle.includes(sTitle)) {
+  } else if (sTitle && (yTitle.includes(sTitle) || yCleanTitle.includes(sTitle))) {
     score += 55;
     titleMatched = true;
   }
@@ -737,56 +830,143 @@ function scoreYouTubeCandidate(
     }
   }
   if (titleTokens.length > 0 && matchedTitleTokens === 0 && !titleMatched) {
-    score -= 40;
+    score -= 60;
+  } else if (titleTokens.length >= 2 && matchedTitleTokens < Math.ceil(titleTokens.length / 2)) {
+    score -= 25;
   }
 
   if (primaryArtist && yChannel.includes(primaryArtist)) {
-    score += 40;
+    score += 50;
   } else if (sArtist && yCombined.includes(sArtist)) {
-    score += 32;
+    score += 38;
   } else if (primaryArtist && yCombined.includes(primaryArtist)) {
-    score += 28;
-  }
-
-  const artistTokens = (primaryArtist || sArtist)
-    .split(' ')
-    .filter((t) => t.length >= 2);
-  for (const tok of artistTokens) {
-    if (yCombined.includes(tok)) score += 6;
+    score += 32;
+  } else if (primaryArtist) {
+    const artistTokens = primaryArtist.split(' ').filter((t) => t.length >= 2);
+    let matchedArtistTokens = 0;
+    for (const tok of artistTokens) {
+      if (yCombined.includes(tok)) {
+        score += 8;
+        matchedArtistTokens += 1;
+      }
+    }
+    if (artistTokens.length > 0 && matchedArtistTokens === 0) {
+      score -= 35;
+    }
   }
 
   if (durationMs > 0 && ytDurationText) {
     const ytSec = parseDurationSeconds(ytDurationText);
     if (ytSec !== null) {
       const diff = Math.abs(ytSec - Math.round(durationMs / 1000));
-      if (diff <= 5) score += 25;
-      else if (diff <= 15) score += 12;
-      else if (diff > 120) score -= 30;
+      if (diff <= 2) score += 55;
+      else if (diff <= 5) score += 40;
+      else if (diff <= 10) score += 20;
+      else if (diff > 90) score -= 100;
+      else if (diff > 30) score -= 45;
     }
   }
 
-  if (yChannel.includes('topic') || /\baudio\b/i.test(yTitle)) {
-    score += 35;
+  if (yChannel.endsWith('topic') || yChannel.includes(' topic')) {
+    score += 60;
+  } else if (/\bofficial audio\b/i.test(ytTitle)) {
+    score += 40;
+  } else if (!isMusicSong && /\baudio\b/i.test(yTitle)) {
+    score += 18;
   }
-  for (const noisy of [
-    'live',
-    'concert',
-    'reprise',
-    'remix',
-    'cover',
-    'reaction',
-    '1 hour',
-    'slowed',
-    'reverb',
-    'karaoke',
-    'official video',
-    'music video',
-  ]) {
-    if (yTitle.includes(noisy) && !sTitle.includes(noisy)) {
-      score -= 25;
+
+  for (const noisy of UNWANTED_SONG_VARIANTS) {
+    if (yCombined.includes(noisy) && !rawSTitle.includes(noisy)) {
+      score -= 90;
     }
   }
   return score;
+}
+
+async function fetchYouTubeMusicSongCandidates(query, maxResults = 12) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(
+      'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB_REMIX',
+              clientVersion: '1.20241127.01.00',
+            },
+          },
+          query,
+          // Filter specifically to YouTube Music "Songs" (studio audio tracks).
+          params: 'EgWKAQIIAWoKEAoQAxAEEAkQBQ%3D%3D',
+        }),
+        signal: controller.signal,
+      },
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const tabs = data?.contents?.tabbedSearchResultsRenderer?.tabs || [];
+    const sections =
+      tabs[0]?.tabRenderer?.content?.sectionListRenderer?.contents || [];
+    const candidates = [];
+    for (const sec of sections) {
+      const shelf = sec?.musicShelfRenderer;
+      if (!shelf) continue;
+      for (const item of shelf.contents || []) {
+        const r = item?.musicResponsiveListItemRenderer;
+        const id =
+          r?.playlistItemData?.videoId ||
+          r?.overlay?.musicItemThumbnailOverlayRenderer?.content
+            ?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint
+            ?.videoId;
+        const cols = r?.flexColumns || [];
+        const ytTitle =
+          cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs
+            ?.map((x) => x.text)
+            .join('')
+            .trim() || '';
+        const subtitle =
+          cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs
+            ?.map((x) => x.text)
+            .join('')
+            .trim() || '';
+        if (!id || !ytTitle) continue;
+        const parts = subtitle
+          .split('•')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const lastPart = parts[parts.length - 1] || '';
+        const duration = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(lastPart)
+          ? lastPart
+          : '';
+        const artistParts = duration ? parts.slice(0, -1) : parts;
+        const ytArtist =
+          (artistParts[0]?.toLowerCase() === 'song'
+            ? artistParts[1]
+            : artistParts[0]) || 'YouTube Music';
+        candidates.push({
+          id,
+          ytTitle,
+          ytArtist,
+          duration,
+          isMusicSong: true,
+        });
+        if (candidates.length >= maxResults) return candidates;
+      }
+    }
+    return candidates;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function fetchYouTubeCandidatesForTrack(query) {
@@ -833,33 +1013,59 @@ async function fetchYouTubeCandidatesForTrack(query) {
   }
 }
 
-async function findNearestYouTubeTrack({ title, artist, durationMs }) {
+async function findNearestYouTubeTrack({
+  title,
+  artist,
+  durationMs,
+  excludeIds,
+}) {
   try {
-    const query = artist ? `${title} ${artist} audio` : `${title} audio`;
-    const candidates = await fetchYouTubeCandidatesForTrack(query.trim());
+    const cleanTitle = cleanSpotifyTitleForSearch(title) || title;
+    const primaryArtist = String(artist || '').split(',')[0].trim();
+    const musicQuery = primaryArtist
+      ? `${cleanTitle} ${primaryArtist}`
+      : cleanTitle;
+
+    let candidates = await fetchYouTubeMusicSongCandidates(musicQuery.trim());
     let best = null;
     let bestScore = -Infinity;
 
-    for (const c of candidates) {
-      const score = scoreYouTubeCandidate(
-        title,
-        artist,
-        durationMs,
-        c.ytTitle,
-        c.ytArtist,
-        c.duration,
-      );
-      if (score > bestScore) {
-        bestScore = score;
-        best = {
-          id: c.id,
-          title: c.ytTitle,
-          artist: c.ytArtist,
-          views: 'YouTube Music',
-          duration: c.duration,
-        };
+    const evaluate = (list) => {
+      for (const c of list) {
+        if (excludeIds?.has(c.id)) continue;
+        const score = scoreYouTubeCandidate(
+          title,
+          artist,
+          durationMs,
+          c.ytTitle,
+          c.ytArtist,
+          c.duration,
+          { isMusicSong: c.isMusicSong === true },
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          best = {
+            id: c.id,
+            title: c.ytTitle,
+            artist: c.ytArtist,
+            views: 'YouTube Music',
+            duration: c.duration,
+          };
+        }
       }
+    };
+
+    evaluate(candidates);
+
+    // Fall back to regular YouTube search only if YouTube Music Songs had no strong match.
+    if (!best || bestScore < 60) {
+      const ytQuery = primaryArtist
+        ? `${cleanTitle} ${primaryArtist} official audio`
+        : `${cleanTitle} official audio`;
+      const ytCandidates = await fetchYouTubeCandidatesForTrack(ytQuery.trim());
+      evaluate(ytCandidates);
     }
+
     if (best && !best.duration && durationMs) {
       const totalSec = Math.round(durationMs / 1000);
       const mins = Math.floor(totalSec / 60);
@@ -1067,7 +1273,10 @@ youtubeRouter.post('/import-spotify', async (req, res) => {
       const batch = spotifyTracks.slice(i, i + batchSize);
       const results = await Promise.all(
         batch.map(async (spTrack) => {
-          const ytTrack = await findNearestYouTubeTrack(spTrack);
+          const ytTrack = await findNearestYouTubeTrack({
+            ...spTrack,
+            excludeIds: seenIds,
+          });
           return { spTrack, ytTrack };
         }),
       );
