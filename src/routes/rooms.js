@@ -229,10 +229,43 @@ roomsRouter.post('/', requireAuth, roomCreateLimiter, async (req, res) => {
 roomsRouter.get('/:code', async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
-    const room = await getActiveRoom(code);
+    let room = await getActiveRoom(code);
     if (!room) {
       return res.status(404).json({ error: 'Room not found or has ended.' });
     }
+
+    const memberId = String(req.query?.memberId || '').trim();
+    const now = Date.now();
+    const members = Array.isArray(room.members) ? [...room.members] : [];
+    let membersChanged = false;
+
+    const updatedMembers = [];
+    for (const m of members) {
+      if (m.id === memberId) {
+        if (!m.lastSeenAt || now - Number(m.lastSeenAt) > 10000) {
+          membersChanged = true;
+          updatedMembers.push({ ...m, lastSeenAt: now });
+        } else {
+          updatedMembers.push(m);
+        }
+      } else if (
+        m.id !== room.ownerId &&
+        m.lastSeenAt &&
+        now - Number(m.lastSeenAt) > 30000
+      ) {
+        membersChanged = true;
+      } else {
+        updatedMembers.push(m);
+      }
+    }
+
+    if (membersChanged) {
+      room = await prisma.room.update({
+        where: { code },
+        data: { members: updatedMembers },
+      });
+    }
+
     return res.json({ room: serializeRoom(room) });
   } catch (err) {
     console.error('get room error:', err);
@@ -284,6 +317,7 @@ roomsRouter.post('/:code/join', roomJoinLimiter, async (req, res) => {
       id: memberId,
       name: memberName,
       avatarUrl: memberAvatarUrl,
+      lastSeenAt: Date.now(),
     };
     if (existingIdx >= 0) {
       members[existingIdx] = memberObj;
