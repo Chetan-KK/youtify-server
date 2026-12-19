@@ -478,6 +478,13 @@ authRouter.post('/fcm-token', requireAuth, async (req, res) => {
     if (token && token.length > 512) {
       return res.status(400).json({ error: 'Invalid FCM token.' });
     }
+    if (token) {
+      // Ensure a device token belongs only to the currently logged-in account.
+      await prisma.user.updateMany({
+        where: { fcmToken: token, id: { not: req.auth.userId } },
+        data: { fcmToken: null },
+      });
+    }
     await prisma.user.update({
       where: { id: req.auth.userId },
       data: { fcmToken: token },
