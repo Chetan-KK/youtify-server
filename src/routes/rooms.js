@@ -800,22 +800,9 @@ roomsRouter.post('/:code/queue/reorder', roomMutationLimiter, async (req, res) =
     }
 
     if (!isOwner) {
-      if (!room.isShared || !member) {
-        return res
+      return res
           .status(403)
           .json({ error: 'Only the room owner can reorder songs.' });
-      }
-      const movedTrack = queue[oldIndex];
-      if (oldIndex === room.currentIndex || newIndex === room.currentIndex) {
-        return res
-          .status(403)
-          .json({ error: 'Only the host can move the currently playing song.' });
-      }
-      if (!movedTrack?.addedById || movedTrack.addedById !== callerId) {
-        return res
-          .status(403)
-          .json({ error: 'You can only reorder songs you added.' });
-      }
     }
 
     if (oldIndex !== newIndex) {
