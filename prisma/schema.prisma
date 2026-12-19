@@ -120,3 +120,21 @@ model Friendship {
   @@index([addresseeId, status])
   @@index([requesterId, status])
 }
+
+model Room {
+  code           String   @id
+  title          String
+  ownerId        String
+  ownerName      String
+  queue          Json
+  currentIndex   Int      @default(0)
+  isPlaying      Boolean  @default(true)
+  positionMs     Int      @default(0)
+  members        Json
+  lastSeekAt     BigInt   @default(0)
+  updatedAtMs    BigInt
+  lastActivityAt DateTime @default(now())
+  createdAt      DateTime @default(now())
+
+  @@index([lastActivityAt])
+}
