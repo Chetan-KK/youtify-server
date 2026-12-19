@@ -129,6 +129,7 @@ model Room {
   queue          Json
   currentIndex   Int      @default(0)
   isPlaying      Boolean  @default(true)
+  isShared       Boolean  @default(false)
   positionMs     Int      @default(0)
   members        Json
   lastSeekAt     BigInt   @default(0)

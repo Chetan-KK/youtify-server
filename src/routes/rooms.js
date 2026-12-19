@@ -53,10 +53,16 @@ function generateRoomCode() {
   return code;
 }
 
-function sanitizeTrack(raw) {
+function sanitizeTrack(raw, fallbackAddedBy = null) {
   const id = String(raw?.id || '').trim();
   const title = String(raw?.title || '').trim();
   if (!id || !title) return null;
+  const addedById = raw?.addedById
+    ? String(raw.addedById).trim()
+    : fallbackAddedBy?.id || null;
+  const addedByName = raw?.addedByName
+    ? String(raw.addedByName).trim()
+    : fallbackAddedBy?.name || null;
   return {
     id,
     title,
@@ -65,6 +71,8 @@ function sanitizeTrack(raw) {
     duration: String(raw?.duration || '').trim(),
     ...(raw?.audioUrl ? { audioUrl: String(raw.audioUrl) } : {}),
     ...(raw?.artworkUrl ? { artworkUrl: String(raw.artworkUrl) } : {}),
+    ...(addedById ? { addedById } : {}),
+    ...(addedByName ? { addedByName } : {}),
   };
 }
 
@@ -79,6 +87,7 @@ function serializeRoom(room) {
     queue,
     currentIndex: room.currentIndex,
     isPlaying: room.isPlaying,
+    isShared: Boolean(room.isShared),
     positionMs: room.positionMs,
     updatedAt: Number(room.updatedAtMs),
     maxMembers: MAX_MEMBERS,
@@ -155,37 +164,47 @@ function getOptionalUser(req) {
 
 roomsRouter.post('/', requireAuth, roomCreateLimiter, async (req, res) => {
   try {
+    const isShared = req.body?.isShared === true;
+    const ownerName =
+      String(req.auth.name || req.body?.ownerName || 'Host')
+        .trim()
+        .slice(0, 40) || 'Host';
     const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
     const queue = [];
     const seen = new Set();
     for (const item of rawTracks.slice(0, MAX_QUEUE_TRACKS)) {
-      const clean = sanitizeTrack(item);
+      const clean = sanitizeTrack(item, {
+        id: req.auth.userId,
+        name: ownerName,
+      });
       if (clean && !seen.has(clean.id)) {
         seen.add(clean.id);
         queue.push(clean);
       }
     }
-    if (queue.length === 0) {
+    if (queue.length === 0 && !isShared) {
       return res
         .status(400)
         .json({ error: 'At least one song is required to start a room.' });
     }
 
     const title =
-      String(req.body?.title || queue[0].title || 'Listening Room')
+      String(
+        req.body?.title ||
+          queue[0]?.title ||
+          (isShared ? `${ownerName}'s Shared Room` : 'Listening Room'),
+      )
         .trim()
         .slice(0, 80) || 'Listening Room';
-    const initialIndex = Math.min(
-      Math.max(Number(req.body?.initialIndex) || 0, 0),
-      queue.length - 1,
-    );
+    const initialIndex =
+      queue.length > 0
+        ? Math.min(
+            Math.max(Number(req.body?.initialIndex) || 0, 0),
+            queue.length - 1,
+          )
+        : 0;
     const now = Date.now();
     const code = generateRoomCode();
-
-    const ownerName =
-      String(req.auth.name || req.body?.ownerName || 'Host')
-        .trim()
-        .slice(0, 40) || 'Host';
 
     let ownerAvatarUrl =
       typeof req.body?.ownerAvatarUrl === 'string' &&
@@ -208,7 +227,8 @@ roomsRouter.post('/', requireAuth, roomCreateLimiter, async (req, res) => {
         ownerName,
         queue,
         currentIndex: initialIndex,
-        isPlaying: true,
+        isPlaying: queue.length > 0,
+        isShared,
         positionMs: Math.max(Number(req.body?.positionMs) || 0, 0),
         members: [
           { id: req.auth.userId, name: ownerName, avatarUrl: ownerAvatarUrl },
@@ -595,7 +615,7 @@ roomsRouter.post('/:code/state', requireAuth, roomMutationLimiter, async (req, r
   }
 });
 
-roomsRouter.post('/:code/queue/add', requireAuth, roomMutationLimiter, async (req, res) => {
+roomsRouter.post('/:code/settings', requireAuth, roomMutationLimiter, async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
     const room = await getActiveRoom(code);
@@ -605,10 +625,47 @@ roomsRouter.post('/:code/queue/add', requireAuth, roomMutationLimiter, async (re
     if (room.ownerId !== req.auth.userId) {
       return res
         .status(403)
+        .json({ error: 'Only the room host can change room settings.' });
+    }
+
+    const isShared = req.body?.isShared === true;
+    const updated = await prisma.room.update({
+      where: { code },
+      data: { isShared, lastActivityAt: new Date() },
+    });
+    const snapshot = serializeRoom(updated);
+    broadcastRoom(code, 'state', snapshot);
+    return res.json({ room: snapshot });
+  } catch (err) {
+    console.error('room settings error:', err);
+    return res.status(500).json({ error: 'Could not update room settings.' });
+  }
+});
+
+roomsRouter.post('/:code/queue/add', roomMutationLimiter, async (req, res) => {
+  try {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const room = await getActiveRoom(code);
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found.' });
+    }
+
+    const authUser = getOptionalUser(req);
+    const callerId =
+      authUser?.userId || String(req.body?.memberId || '').trim();
+    const members = Array.isArray(room.members) ? room.members : [];
+    const member = members.find((m) => m.id === callerId);
+    const isOwner = Boolean(callerId && callerId === room.ownerId);
+    if (!isOwner && (!room.isShared || !member)) {
+      return res
+        .status(403)
         .json({ error: 'Only the room owner can add songs.' });
     }
 
-    const track = sanitizeTrack(req.body?.track);
+    const track = sanitizeTrack(req.body?.track, {
+      id: callerId || room.ownerId,
+      name: member?.name || authUser?.name || room.ownerName,
+    });
     if (!track) {
       return res.status(400).json({ error: 'Valid track is required.' });
     }
@@ -618,13 +675,26 @@ roomsRouter.post('/:code/queue/add', requireAuth, roomMutationLimiter, async (re
         .status(400)
         .json({ error: `Room queue limit (${MAX_QUEUE_TRACKS}) reached.` });
     }
+    const wasEmpty = queue.length === 0;
     if (!queue.some((t) => t.id === track.id)) {
       queue.push(track);
     }
 
+    const now = Date.now();
     const updated = await prisma.room.update({
       where: { code },
-      data: { queue, lastActivityAt: new Date() },
+      data: {
+        queue,
+        ...(wasEmpty
+          ? {
+              currentIndex: 0,
+              isPlaying: true,
+              positionMs: 0,
+              updatedAtMs: BigInt(now),
+            }
+          : {}),
+        lastActivityAt: new Date(now),
+      },
     });
     const snapshot = serializeRoom(updated);
     broadcastRoom(code, 'state', snapshot);
@@ -635,24 +705,46 @@ roomsRouter.post('/:code/queue/add', requireAuth, roomMutationLimiter, async (re
   }
 });
 
-roomsRouter.post('/:code/queue/remove', requireAuth, roomMutationLimiter, async (req, res) => {
+roomsRouter.post('/:code/queue/remove', roomMutationLimiter, async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
     const room = await getActiveRoom(code);
     if (!room) {
       return res.status(404).json({ error: 'Room not found.' });
     }
-    if (room.ownerId !== req.auth.userId) {
-      return res
-        .status(403)
-        .json({ error: 'Only the room owner can remove songs.' });
-    }
+
+    const authUser = getOptionalUser(req);
+    const callerId =
+      authUser?.userId || String(req.body?.memberId || '').trim();
+    const members = Array.isArray(room.members) ? room.members : [];
+    const member = members.find((m) => m.id === callerId);
+    const isOwner = Boolean(callerId && callerId === room.ownerId);
 
     const queue = Array.isArray(room.queue) ? [...room.queue] : [];
     const idx = Number(req.body?.index);
     if (!Number.isInteger(idx) || idx < 0 || idx >= queue.length) {
       return res.status(400).json({ error: 'Invalid track index.' });
     }
+
+    const targetTrack = queue[idx];
+    if (!isOwner) {
+      if (!room.isShared || !member) {
+        return res
+          .status(403)
+          .json({ error: 'Only the room owner can remove songs.' });
+      }
+      if (idx === room.currentIndex) {
+        return res
+          .status(403)
+          .json({ error: 'Only the host can remove the currently playing song.' });
+      }
+      if (!targetTrack?.addedById || targetTrack.addedById !== callerId) {
+        return res
+          .status(403)
+          .json({ error: 'You can only remove songs you added.' });
+      }
+    }
+
     if (queue.length <= 1) {
       return res.status(400).json({ error: 'Room must keep at least one song.' });
     }
@@ -678,18 +770,20 @@ roomsRouter.post('/:code/queue/remove', requireAuth, roomMutationLimiter, async 
   }
 });
 
-roomsRouter.post('/:code/queue/reorder', requireAuth, roomMutationLimiter, async (req, res) => {
+roomsRouter.post('/:code/queue/reorder', roomMutationLimiter, async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
     const room = await getActiveRoom(code);
     if (!room) {
       return res.status(404).json({ error: 'Room not found.' });
     }
-    if (room.ownerId !== req.auth.userId) {
-      return res
-        .status(403)
-        .json({ error: 'Only the room owner can reorder songs.' });
-    }
+
+    const authUser = getOptionalUser(req);
+    const callerId =
+      authUser?.userId || String(req.body?.memberId || '').trim();
+    const members = Array.isArray(room.members) ? room.members : [];
+    const member = members.find((m) => m.id === callerId);
+    const isOwner = Boolean(callerId && callerId === room.ownerId);
 
     const queue = Array.isArray(room.queue) ? [...room.queue] : [];
     const oldIndex = Number(req.body?.oldIndex);
@@ -703,6 +797,25 @@ roomsRouter.post('/:code/queue/reorder', requireAuth, roomMutationLimiter, async
       newIndex >= queue.length
     ) {
       return res.status(400).json({ error: 'Invalid reorder indices.' });
+    }
+
+    if (!isOwner) {
+      if (!room.isShared || !member) {
+        return res
+          .status(403)
+          .json({ error: 'Only the room owner can reorder songs.' });
+      }
+      const movedTrack = queue[oldIndex];
+      if (oldIndex === room.currentIndex || newIndex === room.currentIndex) {
+        return res
+          .status(403)
+          .json({ error: 'Only the host can move the currently playing song.' });
+      }
+      if (!movedTrack?.addedById || movedTrack.addedById !== callerId) {
+        return res
+          .status(403)
+          .json({ error: 'You can only reorder songs you added.' });
+      }
     }
 
     if (oldIndex !== newIndex) {
