@@ -19,6 +19,10 @@ const SEEK_THROTTLE_MS = 200;
 // Room state itself is persisted in PostgreSQL so rooms survive across
 // serverless instances and server restarts.
 const roomClients = new Map();
+const memberStreams = new Map();
+const disconnectTimers = new Map();
+const MEMBER_DISCONNECT_GRACE_MS = 12 * 1000;
+const OWNER_DISCONNECT_GRACE_MS = 30 * 1000;
 
 const roomCreateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -502,6 +506,20 @@ roomsRouter.get('/:code/events', async (req, res) => {
       roomClients.set(code, clients);
     }
     clients.add(res);
+
+    const streamKey = `${code}:${memberId}`;
+    const pendingTimer = disconnectTimers.get(streamKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      disconnectTimers.delete(streamKey);
+    }
+    let mStreams = memberStreams.get(streamKey);
+    if (!mStreams) {
+      mStreams = new Set();
+      memberStreams.set(streamKey, mStreams);
+    }
+    mStreams.add(res);
+
     res.write(`event: state\ndata: ${JSON.stringify(serializeRoom(room))}\n\n`);
 
     const ping = setInterval(() => {
@@ -515,6 +533,51 @@ roomsRouter.get('/:code/events', async (req, res) => {
       clients.delete(res);
       if (clients.size === 0) {
         roomClients.delete(code);
+      }
+
+      const activeStreams = memberStreams.get(streamKey);
+      if (activeStreams) {
+        activeStreams.delete(res);
+        if (activeStreams.size === 0) {
+          memberStreams.delete(streamKey);
+          const graceMs =
+            memberId === room.ownerId
+              ? OWNER_DISCONNECT_GRACE_MS
+              : MEMBER_DISCONNECT_GRACE_MS;
+          const timer = setTimeout(async () => {
+            disconnectTimers.delete(streamKey);
+            if (memberStreams.has(streamKey)) return;
+            try {
+              const latest = await prisma.room.findUnique({ where: { code } });
+              if (!latest) return;
+              if (memberId === latest.ownerId) {
+                const idleFor = Date.now() - latest.lastActivityAt.getTime();
+                if (idleFor >= OWNER_DISCONNECT_GRACE_MS - 2000) {
+                  await prisma.room.delete({ where: { code } }).catch(() => {});
+                  broadcastRoom(code, 'ended', {
+                    reason: 'The host disconnected.',
+                  });
+                  closeRoomStreams(code);
+                }
+                return;
+              }
+              const currentMembers = Array.isArray(latest.members)
+                ? latest.members
+                : [];
+              const nextMembers = currentMembers.filter(
+                (m) => m.id !== memberId,
+              );
+              if (nextMembers.length === currentMembers.length) return;
+              const updated = await prisma.room.update({
+                where: { code },
+                data: { members: nextMembers },
+              });
+              broadcastRoom(code, 'state', serializeRoom(updated));
+            } catch (_) {}
+          }, graceMs);
+          timer.unref?.();
+          disconnectTimers.set(streamKey, timer);
+        }
       }
     });
   } catch (err) {
